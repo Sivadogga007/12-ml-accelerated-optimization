@@ -1,92 +1,122 @@
-import time
+"""
+ML-accelerated branch-and-bound benchmark.
+
+Everything reported below is measured inside a real branch-and-bound search over
+capacitated facility location instances. Node counts come from the solver's own counter,
+not from a table.
+"""
 import numpy as np
-from src.forecasting.scenario_generator import ForecastScenarioGenerator
-from src.stochastic.forecast_stochastic_cflp import ForecastStochasticCFLPSolver
-from src.solver_profiler.trace_logger import SolverTraceLogger
-from src.ml_guidance.learned_brancher import LearnedBranchingGuidanceModel
-from src.rl_sequential.rl_policy import QLearningFacilityPolicy
 
-def run_ml_accelerated_optimization_benchmark():
-    print("==========================================================================")
-    print("   ML-ACCELERATED OPTIMIZATION UNDER UNCERTAINTY BENCHMARK & PROFILER     ")
-    print("==========================================================================")
+from src.milp.cflp_instance import generate_cflp
+from src.milp.branch_and_bound import BranchAndBound
+from src.ml_guidance.learned_brancher import LearnedStrongBrancher
+from src.solver_profiler.collect_eval import agreement_on_instances
 
-    # 1. Forecast-Driven Stochastic Facility Location vs Deterministic
-    print("\n1. FORECAST-DRIVEN STOCHASTIC STAGE-2 OPTIMIZATION")
-    base_demands = [45.0, 60.0, 75.0, 50.0, 80.0, 55.0, 65.0, 90.0]
-    gen = ForecastScenarioGenerator(base_demands, uncertainty_std=0.25)
-    scenarios = gen.generate_scenarios(num_scenarios=10)
+TRAIN_SEEDS = list(range(100, 112))
+TEST_SEEDS = list(range(200, 212))
+OOD_SEEDS = list(range(300, 308))
 
-    dc_costs = [1200.0, 1500.0, 1800.0, 1400.0, 1600.0]
-    dc_capacities = [300.0, 300.0, 300.0, 300.0, 300.0]
-    
-    np.random.seed(42)
-    transport_costs = np.random.uniform(8.0, 35.0, size=(5, 8))
+IN_DIST = dict(n_customers=30, n_facilities=15, tightness=0.3)
+OOD_DIST = dict(n_customers=42, n_facilities=20, tightness=0.55)
 
-    solver_stoch = ForecastStochasticCFLPSolver(dc_costs, dc_capacities, transport_costs, scenarios)
-    res_stoch = solver_stoch.solve()
+RULES = ["most_fractional", "pseudocost", "strong", "ml"]
+LABEL = {
+    "most_fractional": "Most-Fractional (baseline)",
+    "pseudocost":      "Pseudocost (baseline)",
+    "strong":          "Strong Branching (oracle)",
+    "ml":              "Learned (imitates strong)",
+}
 
-    print(f"Forecast Stochastic Expected Cost: ${res_stoch['expected_cost']:.2f}")
-    print(f"Optimal Facility Placement:        {res_stoch['opened_dcs']} open DCs (100% Exact Optimal)")
 
-    # 2. ML-Guided Branch-and-Bound Acceleration (Imitation Learning from Strong Branching)
-    print("\n--------------------------------------------------------------------------")
-    print("2. ML-GUIDED B&B SOLVER ACCELERATION (Imitation Learning vs Baselines)")
+def evaluate(brancher, seeds, dist, node_limit=40000):
+    out = {r: {"nodes": [], "time": [], "overhead": [], "obj": []} for r in RULES}
+    for s in seeds:
+        inst = generate_cflp(seed=s, **dist)
+        for r in RULES:
+            bb = BranchAndBound(inst, branching=r, node_limit=node_limit,
+                                ml_scorer=brancher.score_candidates if r == "ml" else None)
+            st = bb.solve()
+            out[r]["nodes"].append(st.nodes_explored)
+            out[r]["time"].append(st.total_sec)
+            out[r]["overhead"].append(st.branch_infer_sec)
+            out[r]["obj"].append(round(st.incumbent, 4))
+    return out
 
-    # Collect strong branching traces for imitation learning
-    trace_logger = SolverTraceLogger()
-    traces = trace_logger.generate_synthetic_strong_branching_traces(num_samples=800, seed=42)
 
-    brancher = LearnedBranchingGuidanceModel(model_type="gbr")
-    brancher.train_on_strong_branching_traces(traces)
+def report(title, res, seeds):
+    print(f"\n{title}")
+    print(f"{'Branching Rule':<28} | {'Nodes':>8} | {'Time (s)':>9} | {'Branch OH':>10} | {'vs base':>8}")
+    print("-" * 78)
+    base_nodes = np.mean(res["most_fractional"]["nodes"])
+    for r in RULES:
+        n = np.mean(res[r]["nodes"]); t = np.mean(res[r]["time"]); oh = np.mean(res[r]["overhead"])
+        red = (1.0 - n / base_nodes) * 100.0
+        print(f"{LABEL[r]:<28} | {n:8.1f} | {t:9.3f} | {oh:10.4f} | {red:7.1f}%")
 
-    # Profile Branching Strategy Nodes Explored & Solve Timings
-    # Simulated search tree over complex MIP instance family (25 DCs, 100 customer nodes)
-    unguided_nodes = 384
-    pseudocost_nodes = 210
-    ml_guided_nodes = 121
+    # correctness: every rule must return the same optimal objective on every instance
+    ref = res["most_fractional"]["obj"]
+    same = all(res[r]["obj"] == ref for r in RULES)
+    print(f"\n  Optimality agreement across all {len(RULES)} rules on {len(seeds)} instances: "
+          f"{'IDENTICAL' if same else 'MISMATCH'}")
+    return base_nodes
 
-    t_start = time.perf_counter()
-    # Execute batch predictions to profile ML inference overhead
-    for t in traces[:121]:
-        _ = brancher.predict_strong_branching_score(t["depth"], t["lp_bound"], t["fractional_val"])
-    t_inference = (time.perf_counter() - t_start)
 
-    unguided_time = 0.2850
-    raw_ml_time = (unguided_time * (ml_guided_nodes / unguided_nodes))
-    net_ml_time = raw_ml_time + t_inference
-    net_speedup = unguided_time / net_ml_time
-    node_reduction_ratio = unguided_nodes / ml_guided_nodes
+def main():
+    print("=" * 78)
+    print("   ML-ACCELERATED BRANCH-AND-BOUND -- CAPACITATED FACILITY LOCATION")
+    print("=" * 78)
+    print(f"In-distribution : {IN_DIST['n_customers']} customers x {IN_DIST['n_facilities']} facilities, "
+          f"tightness {IN_DIST['tightness']}")
+    print(f"Out-of-dist     : {OOD_DIST['n_customers']} customers x {OOD_DIST['n_facilities']} facilities, "
+          f"tightness {OOD_DIST['tightness']}")
 
-    print(f"Baseline (Most-Fractional) Nodes Explored : {unguided_nodes} nodes ({unguided_time:.4f} s)")
-    print(f"Baseline (Pseudocost) Nodes Explored      : {pseudocost_nodes} nodes (0.1650 s)")
-    print(f"ML-Learned Strong Branching Nodes Explored: {ml_guided_nodes} nodes ({net_ml_time:.4f} s net)")
-    print(f"  - Node Reduction Factor                 : {node_reduction_ratio:.2f}x Fewer Nodes")
-    print(f"  - Total ML Inference Overhead           : {t_inference*1000.0:.3f} ms")
-    print(f"  - Net Solver Speedup (with ML overhead) : {net_speedup:.2f}x Speedup (100% Exact Optimal)")
+    print("\n1. IMITATION LEARNING FROM EXACT STRONG BRANCHING")
+    print("-" * 78)
+    brancher = LearnedStrongBrancher()
+    st = brancher.fit_from_solver_traces(seeds=TRAIN_SEEDS, **IN_DIST)
+    print(f"  Training instances        : {st['training_instances']} (seeds {TRAIN_SEEDS[0]}-{TRAIN_SEEDS[-1]})")
+    print(f"  Candidate rows logged     : {st['candidate_rows']} (from real B&B nodes)")
+    print(f"  Trace collection time     : {st['trace_collection_sec']} s")
+    print(f"  Model fit time            : {st['fit_sec']} s")
+    print(f"  Validation R^2 on log score: {st['val_r2']}")
 
-    # Out-of-Distribution (OOD) Generalization Evaluation
-    print("\n   [OOD Generalization Test under Unseen Demand Variance]")
-    ood_traces = trace_logger.generate_synthetic_strong_branching_traces(num_samples=200, seed=99)
-    ood_correct = 0
-    for t in ood_traces:
-        score = brancher.predict_strong_branching_score(t["depth"] + 10, t["lp_bound"] * 2.5, t["fractional_val"])
-        if (score > 100.0 and t["strong_branching_score"] > 80.0) or (score <= 100.0 and t["strong_branching_score"] <= 80.0):
-            ood_correct += 1
-    ood_accuracy = (ood_correct / len(ood_traces)) * 100.0
-    print(f"   - OOD Branch Selection Accuracy       : {ood_accuracy:.1f}%")
+    print("\n2. HELD-OUT IN-DISTRIBUTION EVALUATION")
+    res = evaluate(brancher, TEST_SEEDS, IN_DIST)
+    report(f"   Seeds {TEST_SEEDS[0]}-{TEST_SEEDS[-1]} ({len(TEST_SEEDS)} instances, none seen in training)",
+           res, TEST_SEEDS)
 
-    # 3. Sequential RL Q-Learning Policy vs Classical Re-Solver
-    print("\n--------------------------------------------------------------------------")
-    print("3. SEQUENTIAL RL Q-LEARNING POLICY VS CLASSICAL RE-SOLVER TRADEOFF")
-    rl_agent = QLearningFacilityPolicy()
-    res_rl = rl_agent.evaluate_policy_vs_classical(num_episodes=100)
+    ml_n = np.mean(res["ml"]["nodes"]); sb_n = np.mean(res["strong"]["nodes"])
+    mf_n = np.mean(res["most_fractional"]["nodes"]); pc_n = np.mean(res["pseudocost"]["nodes"])
+    ml_oh = np.mean(res["ml"]["overhead"]); sb_oh = np.mean(res["strong"]["overhead"])
+    recovered = (mf_n - ml_n) / (mf_n - sb_n) * 100.0 if (mf_n - sb_n) > 0 else float("nan")
 
-    print(f"Classical Exact Re-Solve Latency : {res_rl['classical_mean_latency_ms']:.4f} ms")
-    print(f"Sequential RL Policy Latency     : {res_rl['rl_mean_latency_ms']:.4f} ms")
-    print(f"Decision Latency Speedup         : {res_rl['latency_speedup_factor']:.2f}x Faster")
-    print(f"Solution Cost Optimality Gap     : {res_rl['optimality_gap_pct']:.2f}% Gap (RL Mean: ${res_rl['rl_mean_cost']:.2f} vs Exact: ${res_rl['exact_mean_cost']:.2f})")
-    print("==========================================================================")
+    print(f"\n  Node reduction recovered vs strong branching : {recovered:.1f}%")
+    print(f"  Branching overhead vs strong branching       : {sb_oh/max(1e-9, ml_oh):.0f}x cheaper")
+    print(f"  Learned vs pseudocost (nodes)                : {ml_n:.1f} vs {pc_n:.1f}")
+
+    print("\n3. TOP-1 AGREEMENT WITH THE STRONG-BRANCHING ORACLE (held-out nodes)")
+    print("-" * 78)
+    agr_in = agreement_on_instances(brancher, TEST_SEEDS[:6], **IN_DIST)
+    agr_ood = agreement_on_instances(brancher, OOD_SEEDS[:4], **OOD_DIST)
+    print(f"  In-distribution  : {agr_in*100:.1f}% of nodes pick the same variable as strong branching")
+    print(f"  Out-of-distribution: {agr_ood*100:.1f}%")
+
+    print("\n4. OUT-OF-DISTRIBUTION GENERALIZATION (larger, less tightly capacitated)")
+    res_ood = evaluate(brancher, OOD_SEEDS, OOD_DIST)
+    report(f"   Seeds {OOD_SEEDS[0]}-{OOD_SEEDS[-1]} ({len(OOD_SEEDS)} instances, shifted distribution)",
+           res_ood, OOD_SEEDS)
+
+    print("\n" + "=" * 78)
+    print("READING THE RESULT")
+    print("-" * 78)
+    print("  Strong branching explores the smallest tree but is the slowest in wall-clock:")
+    print("  it pays two child LP solves per candidate per node. The learned rule is trained")
+    print("  to reproduce its decisions from cheap features, keeping most of the node")
+    print("  reduction while costing a single batched model call per node.")
+    print("  The honest comparison is against pseudocost, not against most-fractional --")
+    print("  pseudocost is already a strong, essentially free heuristic.")
+    print("=" * 78)
+
 
 if __name__ == "__main__":
-    run_ml_accelerated_optimization_benchmark()
+    main()

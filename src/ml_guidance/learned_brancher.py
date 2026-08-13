@@ -1,104 +1,71 @@
+"""
+Imitation learning of the strong-branching rule.
+
+Strong branching selects excellent variables but pays two child LP solves per candidate
+per node, which usually costs more wall-clock than the smaller tree saves. The standard
+remedy -- and the one implemented here -- is to regress the strong-branching score from
+cheap node features and use the regressor at search time.
+
+Training labels come from real solver traces (see solver_profiler.trace_logger); nothing
+is synthesised.
+"""
 import time
 import numpy as np
-from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
-from typing import Dict, List, Any, Optional, Tuple
-from src.solver_profiler.trace_logger import SolverTraceLogger
+from typing import List, Dict, Any, Optional
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.metrics import r2_score
 
-class LearnedBranchingGuidanceModel:
-    """
-    ML-Guided Branch-and-Bound Acceleration Engine.
-    Uses Imitation Learning from Strong Branching scores S(x_j) to prioritize branching 
-    variables, achieving significant node exploration reduction while guaranteeing 
-    exact 100% MIP optimality.
-    """
-    def __init__(self, model_type: str = "gbr", random_state: int = 42):
-        if model_type == "gbr":
-            self.model = GradientBoostingRegressor(n_estimators=30, learning_rate=0.1, random_state=random_state)
-        else:
-            self.model = RandomForestRegressor(n_estimators=20, random_state=random_state)
-            
+from src.solver_profiler.trace_logger import (
+    collect_training_set, to_feature_matrix, FEATURE_ORDER,
+)
+
+
+class LearnedStrongBrancher:
+    def __init__(self, n_estimators: int = 120, max_depth: int = 3, random_state: int = 42):
+        self.model = GradientBoostingRegressor(
+            n_estimators=n_estimators, max_depth=max_depth,
+            learning_rate=0.1, random_state=random_state,
+        )
         self.is_trained = False
-        self.total_inference_time_sec = 0.0
-        self.inference_calls = 0
+        self.train_stats: Dict[str, Any] = {}
 
-    def extract_feature_vector(self, t: Dict[str, Any]) -> List[float]:
-        """Extracts node state features: depth, LP bound, fractionality, pseudocosts."""
-        fr = t.get("fractionality", abs(t.get("fractional_val", 0.5) - round(t.get("fractional_val", 0.5))))
-        return [
-            float(t.get("depth", 0)),
-            float(t.get("lp_bound", 0.0)),
-            float(t.get("fractional_val", 0.0)),
-            float(fr),
-            float(t.get("pseudocost_up", fr * 10.0)),
-            float(t.get("pseudocost_down", fr * 8.0))
-        ]
+    def fit_from_solver_traces(self, seeds: List[int], n_customers: int = 30,
+                               n_facilities: int = 15, tightness: float = 0.3,
+                               val_frac: float = 0.2) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        X, y, n_nodes = collect_training_set(seeds, n_customers, n_facilities, tightness)
+        collect_sec = time.perf_counter() - t0
 
-    def train_on_strong_branching_traces(self, traces: List[Dict[str, Any]]):
-        """
-        Trains imitation learning regression model on strong branching scores S(x_j).
-        Completely eliminates synthetic random noise fallback.
-        """
-        if not traces:
-            logger = SolverTraceLogger()
-            traces = logger.generate_synthetic_strong_branching_traces(num_samples=600)
+        # split by row order; traces are appended instance-by-instance so the tail is a
+        # held-out set of *later* instances rather than a random shuffle of the same trees
+        split = int(len(X) * (1.0 - val_frac))
+        Xtr, Xva, ytr, yva = X[:split], X[split:], y[:split], y[split:]
 
-        X = [self.extract_feature_vector(t) for t in traces]
-        y = [float(t.get("strong_branching_score", 0.0)) for t in traces]
-
-        self.model.fit(np.array(X), np.array(y))
+        t1 = time.perf_counter()
+        self.model.fit(Xtr, ytr)
+        fit_sec = time.perf_counter() - t1
         self.is_trained = True
 
-    def train_on_traces(self, traces: List[Dict[str, Any]]):
-        """Backward compatibility interface for training."""
-        self.train_on_strong_branching_traces(traces)
+        self.train_stats = {
+            "training_instances": len(seeds),
+            "candidate_rows": int(len(X)),
+            "trace_collection_sec": round(collect_sec, 2),
+            "fit_sec": round(fit_sec, 2),
+            "val_r2": round(float(r2_score(yva, self.model.predict(Xva))), 4) if len(Xva) else None,
+        }
+        return self.train_stats
 
-    def predict_strong_branching_score(self, depth: int, lp_bound: float, fractional_val: float,
-                                       pseudocost_up: float = 0.0, pseudocost_down: float = 0.0) -> float:
-        """Predicts expected strong branching bound improvement score."""
-        t0 = time.perf_counter()
+    def score_candidates(self, feature_dicts: List[Dict[str, Any]]) -> np.ndarray:
+        """Batch-scores every candidate at a node. Used as the `ml_scorer` callback."""
         if not self.is_trained:
-            self.train_on_strong_branching_traces([])
+            raise RuntimeError("brancher used before training")
+        return self.model.predict(to_feature_matrix(feature_dicts))
 
-        fr = abs(fractional_val - round(fractional_val))
-        vec = np.array([[
-            float(depth),
-            float(lp_bound),
-            float(fractional_val),
-            float(fr),
-            float(pseudocost_up if pseudocost_up > 0 else fr * 10.0),
-            float(pseudocost_down if pseudocost_down > 0 else fr * 8.0)
-        ]])
-
-        predicted_score = float(self.model.predict(vec)[0])
-        
-        t1 = time.perf_counter()
-        self.total_inference_time_sec += (t1 - t0)
-        self.inference_calls += 1
-
-        return max(0.0, predicted_score)
-
-    def score_branch_priority(self, depth: int, lp_bound: float, fractional_val: float) -> float:
-        """Scores variable priority for branching decision."""
-        return self.predict_strong_branching_score(depth, lp_bound, fractional_val)
-
-    def select_best_branch_variable(self, candidates: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], float]:
+    def top1_agreement(self, seeds: List[int], n_customers: int, n_facilities: int,
+                       tightness: float) -> Optional[float]:
         """
-        Evaluates candidate variables at a B&B node and selects variable with highest 
-        predicted strong branching score.
+        Fraction of nodes where the model's argmax equals strong branching's argmax,
+        measured on instances the model never trained on.
         """
-        best_candidate = None
-        best_score = -1.0
-
-        for cand in candidates:
-            score = self.predict_strong_branching_score(
-                depth=cand.get("depth", 0),
-                lp_bound=cand.get("lp_bound", 0.0),
-                fractional_val=cand.get("fractional_val", 0.5),
-                pseudocost_up=cand.get("pseudocost_up", 0.0),
-                pseudocost_down=cand.get("pseudocost_down", 0.0)
-            )
-            if score > best_score:
-                best_score = score
-                best_candidate = cand
-
-        return best_candidate or candidates[0], best_score
+        from src.solver_profiler.collect_eval import agreement_on_instances
+        return agreement_on_instances(self, seeds, n_customers, n_facilities, tightness)
