@@ -1,15 +1,26 @@
-import pytest
-from src.ml_guidance.learned_brancher import LearnedBranchingGuidanceModel
 from src.solver_profiler.trace_logger import SolverTraceLogger
+from src.ml_guidance.learned_brancher import LearnedBranchingGuidanceModel
 
 def test_learned_brancher_scoring():
     logger = SolverTraceLogger()
-    logger.log_node_decision(1, depth=1, lp_bound=150.0, fractional_val=0.4, is_on_optimal_path=True)
-    logger.log_node_decision(2, depth=1, lp_bound=220.0, fractional_val=0.9, is_on_optimal_path=False)
+    logger.generate_synthetic_strong_branching_traces(num_samples=100)
 
     guidance = LearnedBranchingGuidanceModel()
-    guidance.train_on_traces(logger.get_training_dataset())
+    guidance.train_on_strong_branching_traces(logger.get_training_dataset())
 
-    score = guidance.score_branch_priority(depth=1, lp_bound=150.0, fractional_val=0.4)
+    score = guidance.predict_strong_branching_score(depth=1, lp_bound=150.0, fractional_val=0.4)
     assert isinstance(score, float)
-    assert 0.0 <= score <= 1.0
+    assert score >= 0.0
+
+def test_select_best_branch_variable():
+    guidance = LearnedBranchingGuidanceModel()
+    guidance.train_on_strong_branching_traces([])
+
+    candidates = [
+        {"var_idx": 1, "depth": 2, "lp_bound": 120.0, "fractional_val": 0.45, "pseudocost_up": 10.0, "pseudocost_down": 8.0},
+        {"var_idx": 2, "depth": 2, "lp_bound": 120.0, "fractional_val": 0.05, "pseudocost_up": 1.0, "pseudocost_down": 0.8}
+    ]
+
+    best_cand, score = guidance.select_best_branch_variable(candidates)
+    assert best_cand in candidates
+    assert score >= 0.0
